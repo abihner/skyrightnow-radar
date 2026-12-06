@@ -73,6 +73,14 @@ TIMEOUT = 60
 HERE = Path(__file__).resolve().parent
 
 
+
+def _account_id(raw):
+    """Accept the bare account ID or a pasted S3 endpoint URL; return the 32-hex account ID."""
+    m = re.search(r"[0-9a-f]{32}", raw.strip().lower())
+    if not m:
+        raise SystemExit("R2_ACCOUNT_ID must be the 32-character Cloudflare account ID")
+    return m.group(0)
+
 def log(*parts):
     print(*parts, flush=True)
 
@@ -436,9 +444,9 @@ class R2Store:
         self.bucket = os.environ.get("R2_BUCKET", "skyrightnow-radar")
         self.s3 = boto3.client(
             "s3",
-            endpoint_url=f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
-            aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
-            aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+            endpoint_url=f"https://{_account_id(os.environ['R2_ACCOUNT_ID'])}.r2.cloudflarestorage.com",
+            aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"].strip(),
+            aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"].strip(),
             region_name="auto",
             config=Config(retries={"max_attempts": 3}, connect_timeout=20, read_timeout=60),
         )
