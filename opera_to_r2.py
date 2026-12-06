@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
-"""Convert the EUMETNET OPERA maximum-reflectivity composite into Web Mercator PNG frames.
+"""Convert the EUMETNET OPERA maximum-reflectivity composite into Web Mercator map tiles.
 
 Every run:
   1. finds the OPERA DBZH composites of the last KEEP_MINUTES (ORD API, then the public S3 caches),
   2. reads the frames.json manifest already published and stops if the newest frame is in it,
-  3. converts each missing frame: ODIM HDF5 (Lambert azimuthal equal-area) -> Web Mercator grid
-     (nearest neighbour, no smoothing) -> NOAA reflectivity colours (noaa_palette.json) with
-     "no data" and "undetect" transparent -> palette PNG,
-  4. uploads the PNGs and a new frames.json, and deletes frames older than KEEP_MINUTES.
+  3. converts each missing frame: ODIM HDF5 (Lambert azimuthal equal-area) -> 256 px Web Mercator
+     tiles for zooms MIN_ZOOM..MAX_ZOOM (nearest pixel, no smoothing) -> NOAA reflectivity colours
+     (noaa_palette.json) with "no data" and "undetect" transparent -> palette PNGs; tiles without
+     echo are left out. All tiles of a frame go into one bundle object (one R2 write per frame),
+  4. uploads the bundles and a new frames.json, and deletes frames older than KEEP_MINUTES.
 
 Output (bucket prefix "opera/"):
-  opera/frames.json            manifest: times, file names, bounds [west, south, east, north], credit
-  opera/YYYYMMDDTHHMMZ.png     one image per frame
+  opera/frames.json            manifest: times, bundle names, bounds, zooms, coverage, credit
+  opera/YYYYMMDDTHHMMZ.tiles   one tile bundle per frame (format: see bundle())
 
 Storage is Cloudflare R2 through its S3 API (secrets R2_ACCOUNT_ID, R2_ACCESS_KEY_ID,
 R2_SECRET_ACCESS_KEY; bucket R2_BUCKET, default "skyrightnow-radar"), or a local folder with
 --out-dir (dry run, no credentials needed).
 
 Data: EUMETNET OPERA, CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changes made here:
-reprojected to Web Mercator, resampled to OUT_WIDTH pixels wide, coloured with NOAA's scale.
+reprojected to Web Mercator tiles, coloured with NOAA's scale.
 """
 from __future__ import annotations
 
@@ -26,9 +27,12 @@ import argparse
 import datetime as dt
 import io
 import json
+import math
 import os
 import re
+import struct
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -55,7 +59,12 @@ ALLOWED_HOSTS = {urllib.parse.urlsplit(u).hostname for u in S3_ENDPOINTS} | {"ap
 KEY_RE = re.compile(r"OPERA@(\d{8}T\d{4})@0@DBZH\.h5$")
 
 KEEP_MINUTES = int(os.environ.get("KEEP_MINUTES", "120"))
-OUT_WIDTH = int(os.environ.get("OUT_WIDTH", "2048"))
+MIN_ZOOM = int(os.environ.get("MIN_ZOOM", "2"))
+MAX_ZOOM = int(os.environ.get("MAX_ZOOM", "7"))  # z7: 1.2 km Mercator pixels, about OPERA's 1 km
+TILE = 256
+STRIP_TILES = 8  # tiles converted together (memory: 256 x 2048 px per step)
+COVERAGE_WIDTH = 1024  # coverage bitmap width (about 9.5 km Mercator pixels)
+FORMAT = "opera-tiles-1"
 PREFIX = "opera/"
 MANIFEST = PREFIX + "frames.json"
 CREDIT = "EUMETNET OPERA, CC BY 4.0"
@@ -88,8 +97,8 @@ def iso(t: dt.datetime) -> str:
     return t.strftime("%Y-%m-%dT%H:%M:00Z")
 
 
-def file_name(t: dt.datetime) -> str:
-    return t.strftime("%Y%m%dT%H%MZ.png")
+def bundle_name(t: dt.datetime) -> str:
+    return t.strftime("%Y%m%dT%H%MZ.tiles")
 
 
 # ---------------------------------------------------------------- discovery
@@ -194,7 +203,10 @@ def load_palette() -> np.ndarray:
 
 
 PALETTE = load_palette()
-_grids: dict = {}
+PNG_PALETTE = ([0, 0, 0] + PALETTE[:, 1:4].astype(int).flatten().tolist() + [0] * 768)[:768]
+MERC = 20037508.342789244  # half the Web Mercator world width, metres
+COARSE = 8  # exact projection every 8 px, bilinear in between (0.2% of pixels move to a neighbouring source pixel)
+_geoms: dict = {}
 
 
 def attr(group, name):
@@ -202,59 +214,124 @@ def attr(group, name):
     return v.decode() if isinstance(v, bytes) else v.item() if hasattr(v, "item") else v
 
 
-def output_grid(where) -> dict:
-    """Web Mercator grid over the composite's footprint and, for every output pixel, the index of
-    the source pixel under its centre (or -1 outside the composite). Cached per source grid."""
-    projdef = attr(where, "projdef")
-    xsize, ysize = int(attr(where, "xsize")), int(attr(where, "ysize"))
-    xscale, yscale = float(attr(where, "xscale")), float(attr(where, "yscale"))
-    ul = (float(attr(where, "UL_lon")), float(attr(where, "UL_lat")))
-    key = (projdef, xsize, ysize, xscale, yscale, ul, OUT_WIDTH)
-    if key in _grids:
-        return _grids[key]
+class SourceGrid:
+    """OPERA's Lambert grid (from the ODIM where/ group) and the output tile ranges over it."""
 
-    to_src = Transformer.from_crs("EPSG:4326", projdef, always_xy=True)
-    src_to_merc = Transformer.from_crs(projdef, "EPSG:3857", always_xy=True)
-    merc_to_src = Transformer.from_crs("EPSG:3857", projdef, always_xy=True)
-    merc_to_ll = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
+    def __init__(self, where):
+        self.projdef = attr(where, "projdef")
+        self.xsize, self.ysize = int(attr(where, "xsize")), int(attr(where, "ysize"))
+        self.xscale, self.yscale = float(attr(where, "xscale")), float(attr(where, "yscale"))
+        ul = (float(attr(where, "UL_lon")), float(attr(where, "UL_lat")))
+        self.key = (self.projdef, self.xsize, self.ysize, self.xscale, self.yscale, ul)
+        to_src = Transformer.from_crs("EPSG:4326", self.projdef, always_xy=True)
+        self.merc_to_src = Transformer.from_crs("EPSG:3857", self.projdef, always_xy=True)
+        src_to_merc = Transformer.from_crs(self.projdef, "EPSG:3857", always_xy=True)
+        merc_to_ll = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
+        # ODIM UL_lon/UL_lat: outer corner of the upper-left pixel.
+        self.x0, self.y0 = to_src.transform(*ul)
+        # Footprint outline in Web Mercator -> its bounding box.
+        t = np.linspace(0, 1, 400)
+        w, h = self.xsize * self.xscale, self.ysize * self.yscale
+        ex = np.concatenate([self.x0 + t * w, np.full_like(t, self.x0 + w), self.x0 + t * w, np.full_like(t, self.x0)])
+        ey = np.concatenate([np.full_like(t, self.y0), self.y0 - t * h, np.full_like(t, self.y0 - h), self.y0 - t * h])
+        mx, my = src_to_merc.transform(ex, ey)
+        self.mbox = (float(np.min(mx)), float(np.min(my)), float(np.max(mx)), float(np.max(my)))
+        west, south = merc_to_ll.transform(self.mbox[0], self.mbox[1])
+        east, north = merc_to_ll.transform(self.mbox[2], self.mbox[3])
+        self.bounds = [round(west, 6), round(south, 6), round(east, 6), round(north, 6)]
 
-    # ODIM UL_lon/UL_lat: outer corner of the upper-left pixel.
-    x0, y0 = to_src.transform(*ul)
-    # Footprint outline in Web Mercator -> bounding box of the output image.
-    t = np.linspace(0, 1, 400)
-    ex = np.concatenate([x0 + t * xsize * xscale, np.full_like(t, x0 + xsize * xscale), x0 + t * xsize * xscale, np.full_like(t, x0)])
-    ey = np.concatenate([np.full_like(t, y0), y0 - t * ysize * yscale, np.full_like(t, y0 - ysize * yscale), y0 - t * ysize * yscale])
-    mx, my = src_to_merc.transform(ex, ey)
-    xmin, xmax, ymin, ymax = float(np.min(mx)), float(np.max(mx)), float(np.min(my)), float(np.max(my))
-    width = OUT_WIDTH
-    px = (xmax - xmin) / width
-    height = int(round((ymax - ymin) / px))
-    ymin = ymax - height * px  # square pixels
+    def tile_range(self, z):
+        """Tiles [x0, x1] x [y0, y1] (inclusive) that meet the footprint's bounding box at zoom z."""
+        n = 2**z
+        size = 2 * MERC / n
+        xa = int(math.floor((self.mbox[0] + MERC) / size))
+        xb = int(math.floor((self.mbox[2] + MERC) / size))
+        ya = int(math.floor((MERC - self.mbox[3]) / size))
+        yb = int(math.floor((MERC - self.mbox[1]) / size))
+        clamp = lambda v: max(0, min(n - 1, v))  # noqa: E731
+        return clamp(xa), clamp(xb), clamp(ya), clamp(yb)
 
-    cx = xmin + (np.arange(width) + 0.5) * px
-    cy = ymax - (np.arange(height) + 0.5) * px
-    gx, gy = np.meshgrid(cx, cy)
-    sx, sy = merc_to_src.transform(gx, gy)
-    col = np.floor((sx - x0) / xscale)
-    row = np.floor((y0 - sy) / yscale)
-    inside = np.isfinite(col) & np.isfinite(row) & (col >= 0) & (col < xsize) & (row >= 0) & (row < ysize)
-    index = np.where(inside, row * xsize + col, -1).astype(np.int64)
+    def index_for(self, mx: np.ndarray, my: np.ndarray) -> np.ndarray:
+        """Flat source index under each Web Mercator point (nearest pixel), -1 outside the grid."""
+        sx, sy = self.merc_to_src.transform(mx, my)
+        return self._index(np.asarray(sx), np.asarray(sy))
 
-    west, north = merc_to_ll.transform(xmin, ymax)
-    east, south = merc_to_ll.transform(xmax, ymin)
-    grid = {
-        "index": index,
-        "width": width,
-        "height": height,
-        "bounds": [round(west, 6), round(south, 6), round(east, 6), round(north, 6)],
-        "shape": (ysize, xsize),
-    }
-    _grids[key] = grid
-    return grid
+    def _index(self, sx, sy):
+        col = np.floor((sx - self.x0) / self.xscale)
+        row = np.floor((self.y0 - sy) / self.yscale)
+        inside = np.isfinite(col) & np.isfinite(row) & (col >= 0) & (col < self.xsize) & (row >= 0) & (row < self.ysize)
+        return np.where(inside, row * self.xsize + col, -1).astype(np.int64)
+
+    def strip_index(self, z, ty, xa, xb) -> np.ndarray:
+        """Source index for every pixel of tiles xa..xb in tile row ty at zoom z: shape (256, W).
+        The projection is evaluated exactly every COARSE pixels and interpolated bilinearly between
+        (the source coordinates vary smoothly; the error is a tiny fraction of a source pixel)."""
+        res = 2 * MERC / (2**z * TILE)
+        width = (xb - xa + 1) * TILE
+        ci = np.unique(np.append(np.arange(0, width, COARSE), width - 1)).astype(np.float64)
+        cj = np.unique(np.append(np.arange(0, TILE, COARSE), TILE - 1)).astype(np.float64)
+        gx = -MERC + (xa * TILE + ci + 0.5) * res
+        gy = MERC - (ty * TILE + cj + 0.5) * res
+        mx, my = np.meshgrid(gx, gy)
+        sx, sy = self.merc_to_src.transform(mx, my)
+        sx, sy = np.asarray(sx), np.asarray(sy)
+        full_i = np.arange(width, dtype=np.float64)
+        full_j = np.arange(TILE, dtype=np.float64)
+
+        def up(g):
+            rows = np.stack([np.interp(full_i, ci, g[k]) for k in range(len(cj))])  # (len(cj), W)
+            k = np.clip(np.searchsorted(cj, full_j, side="right") - 1, 0, len(cj) - 2)
+            t = ((full_j - cj[k]) / (cj[k + 1] - cj[k]))[:, None]
+            return rows[k] * (1 - t) + rows[k + 1] * t
+
+        return self._index(up(sx), up(sy))
 
 
-def convert(h5_bytes: bytes) -> tuple[bytes, dict, dt.datetime]:
-    """ODIM HDF5 composite -> (PNG bytes, grid, nominal time)."""
+def source_grid(where) -> SourceGrid:
+    g = SourceGrid(where)
+    return _geoms.setdefault(g.key, g)
+
+
+def colour_index(values: np.ndarray, valid: np.ndarray, gain: float, offset: float) -> np.ndarray:
+    """Palette index per pixel: 0 transparent, else 1 + NOAA row. Same rule as the site's
+    noaaPacked: nearest 0.5 dBZ row, clamped to the table (JavaScript Math.round)."""
+    dbz = values * gain + offset
+    row = np.clip(np.floor((dbz - PALETTE[0, 0]) * 2 + 0.5), 0, len(PALETTE) - 1)
+    return np.where(valid, row + 1, 0).astype(np.uint8)
+
+
+def png_bytes(pal_index: np.ndarray) -> bytes:
+    img = Image.fromarray(pal_index, mode="P")
+    img.putpalette(PNG_PALETTE)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True, transparency=0)
+    return buf.getvalue()
+
+
+def coverage_grid(grid: SourceGrid, flat: np.ndarray, nodata: float) -> dict:
+    """Where the composite has radar coverage (any value but "no data"), as a coarse Web Mercator
+    bitmap over the footprint's bounding box, run-length encoded (row-major, runs alternate
+    starting with "not covered"). The map uses it for the "no radar here" notice."""
+    w = COVERAGE_WIDTH
+    x0, y0, x1, y1 = grid.mbox
+    px = (x1 - x0) / w
+    h = int(math.ceil((y1 - y0) / px))
+    cx = x0 + (np.arange(w) + 0.5) * px
+    cy = y1 - (np.arange(h) + 0.5) * px
+    mx, my = np.meshgrid(cx, cy)
+    idx = grid.index_for(mx, my)
+    covered = (idx >= 0) & (flat[np.clip(idx, 0, None)] != nodata)
+    bits = covered.reshape(-1).astype(np.int8)
+    change = np.flatnonzero(np.diff(bits)) + 1
+    edges = np.concatenate([[0], change, [bits.size]])
+    runs = np.diff(edges).tolist()
+    if bits[0] == 1:
+        runs = [0] + runs
+    return {"width": w, "height": h, "bounds": grid.bounds, "runs": runs}
+
+
+def convert(h5_bytes: bytes) -> tuple[bytes, dict]:
+    """ODIM HDF5 composite -> (tile bundle, info). info: time, bounds, tile count, coverage."""
     with h5py.File(io.BytesIO(h5_bytes), "r") as f:
         what = f["what"]
         when = dt.datetime.strptime(attr(what, "date") + attr(what, "time")[:4], "%Y%m%d%H%M").replace(tzinfo=dt.timezone.utc)
@@ -263,26 +340,62 @@ def convert(h5_bytes: bytes) -> tuple[bytes, dict, dt.datetime]:
             raise ValueError("not a DBZH composite")
         gain, offset = float(attr(dwhat, "gain")), float(attr(dwhat, "offset"))
         nodata, undetect = float(attr(dwhat, "nodata")), float(attr(dwhat, "undetect"))
-        grid = output_grid(f["where"])
+        grid = source_grid(f["where"])
         raw = f["dataset1/data1/data"][()]
-    if raw.shape != grid["shape"]:
-        raise ValueError(f"data shape {raw.shape} does not match where/ {grid['shape']}")
-
+    if raw.shape != (grid.ysize, grid.xsize):
+        raise ValueError(f"data shape {raw.shape} does not match where/ ({grid.ysize}, {grid.xsize})")
     flat = raw.reshape(-1)
-    index = grid["index"]
-    picked = np.where(index >= 0, flat[np.clip(index, 0, None)], nodata)
-    valid = (index >= 0) & (picked != nodata) & (picked != undetect) & np.isfinite(picked)
-    dbz = picked * gain + offset
-    # Same rule as the site's noaaPacked: nearest 0.5 dBZ row, clamped to the table (Math.round).
-    row = np.clip(np.floor((dbz - PALETTE[0, 0]) * 2 + 0.5), 0, len(PALETTE) - 1)
-    pal_index = np.where(valid, row + 1, 0).astype(np.uint8)  # 0 = transparent
+    echo = (flat != nodata) & (flat != undetect) & np.isfinite(flat)
 
-    img = Image.fromarray(pal_index, mode="P")
-    colours = [0, 0, 0] + PALETTE[:, 1:4].astype(int).flatten().tolist()
-    img.putpalette(colours + [0] * (768 - len(colours)))
-    buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True, transparency=0)
-    return buf.getvalue(), grid, when
+    tiles: list[tuple[int, int, int, bytes]] = []
+    for z in range(MIN_ZOOM, MAX_ZOOM + 1):
+        xa, xb, ya, yb = grid.tile_range(z)
+        for ty in range(ya, yb + 1):
+            for sa in range(xa, xb + 1, STRIP_TILES):
+                sb = min(sa + STRIP_TILES - 1, xb)
+                idx = grid.strip_index(z, ty, sa, sb)
+                safe = np.clip(idx, 0, None)
+                valid = (idx >= 0) & echo[safe]
+                if not valid.any():
+                    continue
+                pal = colour_index(flat[safe], valid, gain, offset)
+                for k, tx in enumerate(range(sa, sb + 1)):
+                    part = pal[:, k * TILE : (k + 1) * TILE]
+                    if part.any():
+                        tiles.append((z, tx, ty, png_bytes(np.ascontiguousarray(part))))
+    info = {"time": when, "bounds": grid.bounds, "tiles": len(tiles), "coverage": coverage_grid(grid, flat, nodata)}
+    return bundle(tiles), info
+
+
+def tile_key(z: int, x: int, y: int) -> int:
+    return (z << 28) | (x << 14) | y
+
+
+def bundle(tiles: list[tuple[int, int, int, bytes]]) -> bytes:
+    """One object per frame holding all its tiles, so a frame costs one R2 write:
+      b"OPT1", u32 n, then n index entries (u32 key, u32 offset, u32 length; little-endian,
+      sorted by key; key = z << 28 | x << 14 | y; offset from the start of the bundle), then the PNGs.
+    The site reads the index once per frame and each tile with a ranged read."""
+    tiles = sorted(tiles, key=lambda t: tile_key(*t[:3]))
+    head = 8 + 12 * len(tiles)
+    index, body, pos = bytearray(), bytearray(), head
+    for z, x, y, png in tiles:
+        index += struct.pack("<III", tile_key(z, x, y), pos, len(png))
+        body += png
+        pos += len(png)
+    return b"OPT1" + struct.pack("<I", len(tiles)) + bytes(index) + bytes(body)
+
+
+def read_bundle(data: bytes) -> dict[tuple[int, int, int], bytes]:
+    """Inverse of bundle() (tests and checks)."""
+    if data[:4] != b"OPT1":
+        raise ValueError("not a tile bundle")
+    (n,) = struct.unpack_from("<I", data, 4)
+    out = {}
+    for i in range(n):
+        key, off, length = struct.unpack_from("<III", data, 8 + 12 * i)
+        out[(key >> 28, (key >> 14) & 0x3FFF, key & 0x3FFF)] = data[off : off + length]
+    return out
 
 
 # ---------------------------------------------------------------- storage
@@ -358,10 +471,15 @@ class R2Store:
 # ---------------------------------------------------------------- main
 
 
+def parse_iso(s: str) -> dt.datetime:
+    return dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:00Z").replace(tzinfo=dt.timezone.utc)
+
+
 def run(store, source_files: list[str] | None = None, now: dt.datetime | None = None) -> int:
     now = now or dt.datetime.now(dt.timezone.utc)
     manifest = store.get_json(MANIFEST) or {}
-    have = {f["time"]: f for f in manifest.get("frames", []) if isinstance(f, dict) and "time" in f}
+    fmt_ok = manifest.get("format") == FORMAT
+    have = {f["time"]: f for f in manifest.get("frames", []) if fmt_ok and isinstance(f, dict) and "time" in f}
 
     if source_files:  # dry run on local files: every file is converted
         todo = [(None, p) for p in source_files]
@@ -376,8 +494,9 @@ def run(store, source_files: list[str] | None = None, now: dt.datetime | None = 
             return 0
         todo = [(t, available[t]) for t in sorted(available) if iso(t) not in have]
 
-    bounds = manifest.get("bounds")
-    size = manifest.get("size")
+    bounds = manifest.get("bounds") if fmt_ok else None
+    coverage = manifest.get("coverage") if fmt_ok else None
+    newest_done = None
     written = 0
     for t, src in todo:
         if t is None:
@@ -387,41 +506,49 @@ def run(store, source_files: list[str] | None = None, now: dt.datetime | None = 
             if status != 200 or not body:
                 log(f"{iso(t)}: download status {status}; skipped")
                 continue
+        started = time.monotonic()
         try:
-            png, grid, when = convert(body)
+            data, info = convert(body)
         except Exception as e:  # noqa: BLE001 - one bad file must not stop the others
             log(f"{src}: conversion failed: {e}")
             continue
+        when = info["time"]
         if t is not None and when != t:
             log(f"{src}: file time {iso(when)} differs from its name; skipped")
             continue
-        if bounds and (grid["bounds"] != bounds or [grid["width"], grid["height"]] != size):
+        if bounds and info["bounds"] != bounds:
             log("composite grid changed: dropping frames drawn on the old grid")
             have = {}
-        bounds, size = grid["bounds"], [grid["width"], grid["height"]]
-        name = file_name(when)
-        store.put(PREFIX + name, png, "image/png", "public, max-age=86400, immutable")
-        have[iso(when)] = {"time": iso(when), "file": name}
+        bounds = info["bounds"]
+        if newest_done is None or when > newest_done:
+            newest_done, coverage = when, info["coverage"]
+        name = bundle_name(when)
+        store.put(PREFIX + name, data, "application/octet-stream", "public, max-age=86400, immutable")
+        have[iso(when)] = {"time": iso(when), "file": name, "tiles": info["tiles"]}
         written += 1
-        log(f"{iso(when)}: {name} {len(png) / 1024:.0f} KB")
+        log(f"{iso(when)}: {name} {info['tiles']} tiles, {len(data) / 1024:.0f} KB, {time.monotonic() - started:.1f} s")
 
     if not written and not source_files:
         log("no new frame could be converted")
         return 1
 
-    newest = max(dt.datetime.strptime(k, "%Y-%m-%dT%H:%M:00Z").replace(tzinfo=dt.timezone.utc) for k in have)
+    newest = max(parse_iso(k) for k in have)
     cutoff = newest - dt.timedelta(minutes=KEEP_MINUTES)
-    frames = sorted((f for k, f in have.items() if dt.datetime.strptime(k, "%Y-%m-%dT%H:%M:00Z").replace(tzinfo=dt.timezone.utc) > cutoff), key=lambda f: f["time"])
+    frames = sorted((f for k, f in have.items() if parse_iso(k) > cutoff), key=lambda f: f["time"])
     out = {
+        "format": FORMAT,
         "source": "EUMETNET OPERA",
         "product": "OPERA maximum reflectivity composite (DBZH)",
         "credit": CREDIT,
         "license": "https://creativecommons.org/licenses/by/4.0/",
-        "changes": "Reprojected to Web Mercator (nearest neighbour), coloured on NOAA's reflectivity scale; no data and no echo are transparent.",
+        "changes": "Reprojected to Web Mercator tiles (nearest pixel, no smoothing), coloured on NOAA's reflectivity scale; no data and no echo are transparent.",
         "bounds": bounds,
-        "size": size,
+        "minzoom": MIN_ZOOM,
+        "maxzoom": MAX_ZOOM,
+        "tileSize": TILE,
         "updated": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "frames": frames,
+        "coverage": coverage,
     }
     store.put(MANIFEST, json.dumps(out, separators=(",", ":")).encode(), "application/json", "public, max-age=60")
 

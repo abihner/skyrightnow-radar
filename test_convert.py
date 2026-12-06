@@ -8,8 +8,6 @@ import os
 import sys
 import tempfile
 
-os.environ.setdefault("OUT_WIDTH", "1024")
-
 import h5py  # noqa: E402
 import numpy as np  # noqa: E402
 from PIL import Image  # noqa: E402
@@ -53,38 +51,59 @@ def build() -> bytes:
     return buf.getvalue()
 
 
-def pixel_of(lon, lat, bounds, size):
-    w, s, e, n = bounds
+def tile_pixel(lon, lat, z):
+    n = 2**z
+    x = (lon + 180) / 360 * n * m.TILE
+    y = (1 - math.log(math.tan(math.pi / 4 + math.radians(lat) / 2)) / math.pi) / 2 * n * m.TILE
+    return (z, int(x // m.TILE), int(y // m.TILE)), (int(x % m.TILE), int(y % m.TILE))
+
+
+def covered(cov, lon, lat):
+    w, s, e, n = cov["bounds"]
     merc = lambda la: math.log(math.tan(math.pi / 4 + math.radians(la) / 2))  # noqa: E731
-    x = (lon - w) / (e - w) * size[0]
-    y = (merc(n) - merc(lat)) / (merc(n) - merc(s)) * size[1]
-    return int(x), int(y)
+    x = int((lon - w) / (e - w) * cov["width"])
+    y = int((merc(n) - merc(lat)) / (merc(n) - merc(s)) * cov["height"])
+    if not (0 <= x < cov["width"] and 0 <= y < cov["height"]):
+        return False
+    target, pos, bit = y * cov["width"] + x, 0, 0
+    for run in cov["runs"]:
+        if target < pos + run:
+            return bit == 1
+        pos += run
+        bit ^= 1
+    return False
 
 
 def main() -> int:
-    png, grid, when = m.convert(build())
-    img = Image.open(io.BytesIO(png)).convert("RGBA")
-    size = (grid["width"], grid["height"])
-    assert img.size == size, (img.size, size)
-    assert m.iso(when) == "2026-12-06T17:30:00Z", when
+    data, info = m.convert(build())
+    tiles = m.read_bundle(data)
+    assert m.iso(info["time"]) == "2026-12-06T17:30:00Z", info["time"]
     fails = 0
     pal = m.PALETTE
-    for lon, lat, v in ECHOES:
-        i = int(np.clip(math.floor((v - pal[0, 0]) * 2 + 0.5), 0, len(pal) - 1))
-        want = tuple(int(c) for c in pal[i, 1:4]) + (255,)
-        got = img.getpixel(pixel_of(lon, lat, grid["bounds"], size))
-        ok = got == want
+
+    def check(ok, text):
+        nonlocal fails
         fails += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} echo {v:6.1f} dBZ at {lon},{lat}: {got} (want {want})")
+        print(f"{'ok  ' if ok else 'FAIL'} {text}")
+
+    for z in (m.MIN_ZOOM, 5, m.MAX_ZOOM):
+        for lon, lat, v in ECHOES:
+            i = int(np.clip(math.floor((v - pal[0, 0]) * 2 + 0.5), 0, len(pal) - 1))
+            want = tuple(int(c) for c in pal[i, 1:4]) + (255,)
+            key, px = tile_pixel(lon, lat, z)
+            got = Image.open(io.BytesIO(tiles[key])).convert("RGBA").getpixel(px) if key in tiles else None
+            check(got == want, f"z{z} echo {v:6.1f} dBZ at {lon},{lat} tile {key}: {got} (want {want})")
     for name, (lon, lat) in (("undetect", EMPTY), ("no data", NODATA_AT)):
-        got = img.getpixel(pixel_of(lon, lat, grid["bounds"], size))
-        ok = got[3] == 0
-        fails += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} {name} at {lon},{lat} transparent: {got}")
-    # Outside the composite's footprint (mid-Atlantic, south-west corner of the image) is transparent.
-    got = img.getpixel((2, size[1] - 3))
-    fails += got[3] != 0
-    print(f"{'ok  ' if got[3] == 0 else 'FAIL'} outside the composite transparent: {got}")
+        key, px = tile_pixel(lon, lat, m.MAX_ZOOM)
+        got = Image.open(io.BytesIO(tiles[key])).convert("RGBA").getpixel(px) if key in tiles else (0, 0, 0, 0)
+        check(got[3] == 0, f"{name} at {lon},{lat} transparent: {got}")
+    # Tiles without echo are left out: at z7 only the 4 echo spots (5x5 cells of 10 km) have tiles.
+    z7 = [k for k in tiles if k[0] == m.MAX_ZOOM]
+    check(0 < len(z7) <= 4 * 4, f"z{m.MAX_ZOOM}: only tiles with echo ({len(z7)})")
+    cov = info["coverage"]
+    check(covered(cov, 2.35, 48.85) and covered(cov, 5.0, 45.0), "coverage: echo and undetect areas are covered")
+    check(not covered(cov, 25.0, 35.0), "coverage: the no-data area is not covered")
+    check(not covered(cov, -38.0, 33.0), "coverage: outside the composite is not covered")
     with tempfile.TemporaryDirectory() as tmp:
         src = os.path.join(tmp, "sample.h5")
         with open(src, "wb") as fh:
@@ -92,9 +111,14 @@ def main() -> int:
         out = os.path.join(tmp, "out")
         assert m.run(m.DirStore(out), [src]) == 0
         man = m.DirStore(out).get_json(m.MANIFEST)
-        ok = man["frames"] == [{"time": "2026-12-06T17:30:00Z", "file": "20261206T1730Z.png"}] and man["credit"] == m.CREDIT
-        fails += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} manifest: {man['frames']}, bounds {man['bounds']}")
+        ok = (
+            [f["time"] for f in man["frames"]] == ["2026-12-06T17:30:00Z"]
+            and man["frames"][0]["file"] == "20261206T1730Z.tiles"
+            and man["credit"] == m.CREDIT
+            and man["format"] == m.FORMAT
+            and (man["minzoom"], man["maxzoom"]) == (m.MIN_ZOOM, m.MAX_ZOOM)
+        )
+        check(ok, f"manifest: {man['frames']}, bounds {man['bounds']}")
     print("PASS" if not fails else f"{fails} FAILED")
     return 1 if fails else 0
 
